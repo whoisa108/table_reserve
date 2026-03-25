@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Download, Square, MousePointer2, X, Hash, ZoomIn, ZoomOut, Maximize } from 'lucide-react';
+import { Download, Square, MousePointer2, X, Hash, ZoomIn, ZoomOut, Maximize, ArrowRight, ArrowDown, Trash2 } from 'lucide-react';
 
 const GRID_SIZE = 20;
 const TABLE_SIZE = 80;
@@ -22,15 +22,16 @@ export default function App() {
   const [isPanning, setIsPanning] = useState(false);
   const canvasRef = useRef(null);
 
-  // 拖曳狀態管理
+  // 拖曳與編輯狀態管理
   const [draggingTable, setDraggingTable] = useState(null);
   const [draggingObstacle, setDraggingObstacle] = useState(null);
   const [drawingObstacle, setDrawingObstacle] = useState(null);
+  const [resizingObstacle, setResizingObstacle] = useState(null); // { id, startX, startY, startW, startH, currentW, currentH }
   const [selectedObject, setSelectedObject] = useState(null); // { type, id }
   
-  const selectedObjRef = useRef(selectedObject);
-  useEffect(() => { selectedObjRef.current = selectedObject; }, [selectedObject]);
-
+  // 自動編號狀態
+  const [autoNumberMode, setAutoNumberMode] = useState('horizontal'); // 'horizontal' | 'vertical'
+  
   // 網格貼齊函式
   const snapToGrid = (value) => Math.round(value / GRID_SIZE) * GRID_SIZE;
 
@@ -111,19 +112,37 @@ export default function App() {
   const handleZoomOut = () => setCamera(p => ({ ...p, zoom: Math.max(0.1, p.zoom / 1.2) }));
   const handleResetZoom = () => setCamera({ x: 0, y: 0, zoom: 1 });
 
-  // --- 自動編號 ---
+  // --- 自動編號切換 ---
   const handleAutoNumber = () => {
-    // 依據 Y 及 X 座標排序，同一排 (Y差距小於 40px) 視為同行，以 X 排序
-    const sorted = [...tables].sort((a, b) => {
-      if (Math.abs(a.y - b.y) > 40) return a.y - b.y;
-      return a.x - b.x;
-    });
+    let sorted;
+    if (autoNumberMode === 'horizontal') {
+      // 橫向: 容錯 40px，先比較 Y 再比較 X
+      sorted = [...tables].sort((a, b) => {
+        if (Math.abs(a.y - b.y) > 40) return a.y - b.y;
+        return a.x - b.x;
+      });
+      setAutoNumberMode('vertical');
+    } else {
+      // 縱向: 容錯 40px，先比較 X 再比較 Y
+      sorted = [...tables].sort((a, b) => {
+        if (Math.abs(a.x - b.x) > 40) return a.x - b.x;
+        return a.y - b.y;
+      });
+      setAutoNumberMode('horizontal');
+    }
 
     const newTables = tables.map(t => {
       const idx = sorted.findIndex(st => st.id === t.id);
       return { ...t, label: String(idx + 1) };
     });
     setTables(newTables);
+  };
+
+  // --- 清除所有桌名 ---
+  const handleClearNames = () => {
+    if (window.confirm("確定要清除所有的桌次編號與名稱嗎？(包含主桌也會被清除)")) {
+      setTables(tables.map(t => ({ ...t, label: "" })));
+    }
   };
 
   // --- 左側拖曳新增桌子 ---
@@ -135,7 +154,6 @@ export default function App() {
       let newX = snapToGrid(x - TABLE_SIZE / 2);
       let newY = snapToGrid(y - TABLE_SIZE / 2);
 
-      // 往周圍尋找不碰撞處
       let maxAttempts = 10;
       while (checkCollision({ x: newX, y: newY, width: TABLE_SIZE, height: TABLE_SIZE }) && maxAttempts > 0) {
         newX += GRID_SIZE;
@@ -148,7 +166,7 @@ export default function App() {
       const newId = `t-${Date.now()}`;
       setTables([...tables, {
         id: newId,
-        label: "", // 新增沒數字，透過 auto-number 或右側編輯賦予
+        label: "", 
         x: newX,
         y: newY,
         seats: 0,
@@ -160,7 +178,7 @@ export default function App() {
     }
   };
 
-  // --- 畫布與物件事件 ---
+  // --- 畫布與物件事件 (滑鼠/觸控) ---
   const handlePointerDown = (e, targetType, targetId) => {
     e.stopPropagation();
 
@@ -172,16 +190,31 @@ export default function App() {
     
     if (e.button !== 0) return; 
 
-    // 點擊空白處取消選取
+    // 選取邏輯
     if (targetType === 'canvas') {
       setSelectedObject(null);
-    } else {
+    } else if (targetType !== 'resize-obstacle') {
       setSelectedObject({ type: targetType, id: targetId });
     }
 
     const { x, y } = getCanvasCoords(e.clientX, e.clientY);
 
-    if (mode === 'draw-obstacle' && targetType === 'canvas') {
+    // 操作模式判斷
+    if (targetType === 'resize-obstacle') {
+      const obs = obstacles.find(o => o.id === targetId);
+      if (obs) {
+        setResizingObstacle({
+          id: targetId,
+          startX: x,
+          startY: y,
+          startW: obs.width,
+          startH: obs.height,
+          currentW: obs.width,
+          currentH: obs.height
+        });
+      }
+      return;
+    } else if (mode === 'draw-obstacle' && targetType === 'canvas') {
       const snappedX = snapToGrid(x);
       const snappedY = snapToGrid(y);
       setDrawingObstacle({ startX: snappedX, startY: snappedY, currentX: snappedX, currentY: snappedY });
@@ -208,7 +241,18 @@ export default function App() {
 
     const { x, y } = getCanvasCoords(e.clientX, e.clientY);
 
-    if (drawingObstacle) {
+    if (resizingObstacle) {
+      const deltaX = x - resizingObstacle.startX;
+      const deltaY = y - resizingObstacle.startY;
+      const newW = Math.max(GRID_SIZE, snapToGrid(resizingObstacle.startW + deltaX));
+      const newH = Math.max(GRID_SIZE, snapToGrid(resizingObstacle.startH + deltaY));
+      
+      setResizingObstacle(prev => ({
+        ...prev,
+        currentW: newW,
+        currentH: newH
+      }));
+    } else if (drawingObstacle) {
       setDrawingObstacle(prev => ({ ...prev, currentX: snapToGrid(x), currentY: snapToGrid(y) }));
     } else if (draggingTable) {
       const newX = snapToGrid(x - draggingTable.offsetX);
@@ -238,7 +282,19 @@ export default function App() {
       return;
     }
 
-    if (drawingObstacle) {
+    if (resizingObstacle) {
+      const obs = obstacles.find(o => o.id === resizingObstacle.id);
+      if (obs && resizingObstacle.currentW && resizingObstacle.currentH) {
+        const width = resizingObstacle.currentW;
+        const height = resizingObstacle.currentH;
+        // Check collision on release
+        const isInvalid = checkCollision({ x: obs.x, y: obs.y, width, height }, 'obstacle', obs.id);
+        if (!isInvalid) {
+          updateObstacle(obs.id, { width, height });
+        }
+      }
+      setResizingObstacle(null);
+    } else if (drawingObstacle) {
       const { startX, startY, currentX, currentY } = drawingObstacle;
       const x = Math.min(startX, currentX);
       const y = Math.min(startY, currentY);
@@ -249,9 +305,9 @@ export default function App() {
         const newRect = { x, y, width, height };
         if (!checkCollision(newRect)) {
           const newId = `obs-${Date.now()}`;
-          setObstacles([...obstacles, { id: newId, label: 'Obstacle', x, y, width, height }]);
+          setObstacles([...obstacles, { id: newId, label: 'Walkway / Obstacle', x, y, width, height }]);
           setSelectedObject({ type: 'obstacle', id: newId });
-          setMode('select'); // 回歸選取模式
+          setMode('select');
         }
       }
       setDrawingObstacle(null);
@@ -270,7 +326,7 @@ export default function App() {
     setSelectedObject(null);
   }
 
-  // 匯出 JSON: 只取物件所在的 bounding box 往外推 2 格
+  // 匯出 JSON
   const handleExport = () => {
     if (tables.length === 0 && obstacles.length === 0) return;
 
@@ -340,20 +396,32 @@ export default function App() {
   return (
     <div className="flex flex-col h-screen bg-slate-50 font-sans overflow-hidden">
       {/* 頂部導航列 (懸浮橫桿) */}
-      <header className="h-16 bg-white border-b border-gray-200 px-6 flex items-center justify-between shadow-sm z-30 relative">
+      <header className="h-16 bg-white border-b border-gray-200 px-6 flex items-center justify-between shadow-sm z-30 relative shrink-0">
         <div className="flex items-center gap-6">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold shadow-md">TR</div>
             <h1 className="text-xl font-bold text-gray-800 tracking-tight">TableReserve</h1>
           </div>
-          <div className="h-6 w-px bg-gray-300 mx-2" />
-          {/* 自動編號按鈕 */}
-          <button
-            onClick={handleAutoNumber}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition font-medium text-sm"
-          >
-            <Hash size={16} /> Auto-Number Tables
-          </button>
+          <div className="h-6 w-px bg-gray-300 mx-1" />
+          
+          {/* 自動編號按鈕 (包含水平/垂直狀態) */}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleAutoNumber}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition font-medium text-sm"
+              title="Click to re-number and toggle direction"
+            >
+              <Hash size={16} /> 
+              Auto-Number
+              {autoNumberMode === 'horizontal' ? <ArrowRight size={14}/> : <ArrowDown size={14}/>}
+            </button>
+            <button
+              onClick={handleClearNames}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 text-red-600 hover:bg-red-100 transition font-medium text-sm ml-1"
+            >
+              <Trash2 size={16} /> Clear Names
+            </button>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <button title="Zoom Out" onClick={handleZoomOut} className="p-2 rounded-lg hover:bg-gray-100"><ZoomOut size={18} /></button>
@@ -395,7 +463,7 @@ export default function App() {
 
           <div>
             <h2 className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-3">Add Table</h2>
-            <p className="text-xs text-gray-500 mb-4 leading-relaxed">Drag the table shape below onto the canvas to spawn a new table.</p>
+            <p className="text-[11px] text-gray-500 mb-4 leading-relaxed">Drag the table shape below onto the canvas to spawn a new table.</p>
             <div className="flex justify-center items-center py-4 bg-gray-50/50 rounded-xl border border-gray-100 shadow-inner">
               <div 
                 draggable
@@ -403,7 +471,7 @@ export default function App() {
                   setMode('select');
                   e.dataTransfer.setData('type', 'new-table');
                 }}
-                className="rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing hover:scale-105 transition-transform"
+                className="rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing hover:scale-105 transition-transform shadow-sm"
                 style={{ width: 60, height: 60, border: `4px solid ${selectedColor}`, backgroundColor: 'white' }}
               >
                 <span className="text-[10px] text-gray-400 font-bold">Drag Me</span>
@@ -450,7 +518,7 @@ export default function App() {
                       id="isMainTable"
                       checked={table.isMainTable}
                       onChange={(e) => updateTable(table.id, { isMainTable: e.target.checked })}
-                      className="w-4 h-4 text-yellow-600 rounded focus:ring-yellow-500"
+                      className="w-4 h-4 text-yellow-600 rounded focus:ring-yellow-500 cursor-pointer"
                     />
                   </div>
                   <div>
@@ -482,11 +550,13 @@ export default function App() {
                   <div>
                     <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider mb-1 block">Obstacle Label</label>
                     <input 
-                      value={obs.label || "Obstacle"}
+                      value={obs.label || ""}
                       onChange={(e) => updateObstacle(obs.id, { label: e.target.value })}
                       className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all shadow-sm font-semibold text-gray-800"
+                      placeholder="e.g. Walkway, Stage"
                     />
                   </div>
+                  <p className="text-[11px] text-gray-500">Hint: You can resize this obstacle by pulling its bottom-right corner when selected.</p>
                 </div>
               );
             })()}
@@ -512,8 +582,7 @@ export default function App() {
           onPointerDown={(e) => handlePointerDown(e, 'canvas')}
           onDragOver={handleCanvasDragOver}
           onDrop={handleCanvasDrop}
-          tabIndex={0} // for catching events properly if needed
-          /* Instead of setting background image on main, we can set it so it scales properly */
+          tabIndex={0}
         >
           {/* 無限畫布層 */}
           <div 
@@ -523,7 +592,7 @@ export default function App() {
               backgroundImage: 'radial-gradient(circle, #cbd5e1 1.5px, transparent 1.5px)',
               backgroundSize: `${GRID_SIZE}px ${GRID_SIZE}px`,
               backgroundPosition: '0 0',
-              // 給一個極大的寬高來模擬無限背景
+              // 給一個大的背景
               width: '1000vw', height: '1000vh', left: '-500vw', top: '-500vh'
             }}
           />
@@ -535,6 +604,7 @@ export default function App() {
             {/* 渲染障礙物 */}
             {obstacles.map(obs => {
               const isSelected = selectedObject?.id === obs.id;
+              // 當前是否正在被改變大小中？若是的話原先的障礙物可以隱藏？不，不隱藏，由預覽層顯示更改
               return (
                 <div
                   key={obs.id}
@@ -550,13 +620,43 @@ export default function App() {
                   }}
                 >
                   <div className="bg-slate-800/80 px-2 py-1 rounded backdrop-blur-sm shadow pointer-events-none select-none max-w-full overflow-hidden text-ellipsis whitespace-nowrap">
-                    {obs.label || 'Obstacle'}
+                    {obs.label || 'Walkway / Obstacle'}
                   </div>
+                  
+                  {/* Resize Handle (針對被選取的障礙物) */}
+                  {isSelected && mode === 'select' && (
+                    <div 
+                      className="absolute right-0 bottom-0 w-3.5 h-3.5 bg-white border border-indigo-500 cursor-se-resize translate-x-[40%] translate-y-[40%] rounded-sm shadow-md z-30 pointer-events-auto"
+                      onPointerDown={(e) => handlePointerDown(e, 'resize-obstacle', obs.id)}
+                    />
+                  )}
                 </div>
               );
             })}
 
-            {/* 渲染繪製中的障礙物 */}
+            {/* 渲染正在改變尺寸的預覽框 */}
+            {resizingObstacle && resizingObstacle.currentW && (() => {
+              const obs = obstacles.find(o => o.id === resizingObstacle.id);
+              if (!obs) return null;
+              const width = resizingObstacle.currentW;
+              const height = resizingObstacle.currentH;
+              const isInvalid = checkCollision({ x: obs.x, y: obs.y, width, height }, 'obstacle', obs.id);
+
+              return (
+                <div
+                  className={`absolute border-2 pointer-events-none rounded sm backdrop-blur-sm transition-colors z-50 flex items-center justify-center ${isInvalid ? 'bg-red-500/40 border-red-500' : 'bg-blue-400/30 border-blue-500 border-dashed'}`}
+                  style={{ left: obs.x, top: obs.y, width, height }}
+                >
+                  {isInvalid ? (
+                    <div className="bg-red-600/90 text-white text-[10px] font-bold px-2 py-1 flex flex-col items-center rounded shadow-md whitespace-nowrap"><span className="opacity-75">Overlap Detected</span><span>{width} x {height}</span></div>
+                  ) : (
+                    <div className="bg-blue-600/90 text-white text-[10px] font-bold px-2 py-1 rounded shadow-md whitespace-nowrap">{width} x {height}</div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* 渲染繪製中的新障礙物 */}
             {drawingObstacle && (() => {
               const x = Math.min(drawingObstacle.startX, drawingObstacle.currentX);
               const y = Math.min(drawingObstacle.startY, drawingObstacle.currentY);
@@ -566,10 +666,10 @@ export default function App() {
 
               return (
                 <div
-                  className={`absolute border-2 pointer-events-none rounded sm backdrop-blur-sm transition-colors ${isInvalid ? 'bg-red-500/40 border-red-500 z-50' : 'bg-slate-400/50 border-slate-500 border-dashed z-30'}`}
+                  className={`absolute border-2 pointer-events-none rounded sm backdrop-blur-sm transition-colors z-30 ${isInvalid ? 'bg-red-500/40 border-red-500' : 'bg-slate-400/50 border-slate-500 border-dashed'}`}
                   style={{ left: x, top: y, width, height }}
                 >
-                  {isInvalid && <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-red-600/90 text-white text-xs font-bold px-2 py-1 rounded shadow-md whitespace-nowrap">Overlap Detected</div>}
+                  {isInvalid && <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-red-600/90 text-white text-[10px] font-bold px-2 py-1 rounded shadow-md whitespace-nowrap">Overlap Detected</div>}
                 </div>
               );
             })()}
@@ -578,7 +678,6 @@ export default function App() {
             {tables.map(table => {
               const isSelected = selectedObject?.id === table.id;
               const isMain = table.isMainTable;
-              // 水位填充百分比
               const fillPercent = (table.seats / 10) * 100;
               
               return (
@@ -588,7 +687,6 @@ export default function App() {
                   style={{
                     left: table.x, top: table.y,
                     width: TABLE_SIZE, height: TABLE_SIZE,
-                    // 金色邊框與光暈給主桌，否則是一般指定顏色，如果是選取狀態加上 ring
                     border: `4px solid ${isMain ? '#fbbf24' : table.color}`,
                     boxShadow: isMain ? '0 0 15px rgba(251,191,36,0.6)' : (isSelected ? '0 0 0 4px rgba(99,102,241,0.3)' : ''),
                   }}
@@ -603,7 +701,7 @@ export default function App() {
                        style={{ 
                          height: `${fillPercent}%`, 
                          backgroundColor: table.color,
-                         opacity: 0.25 // 淡化底色
+                         opacity: 0.25
                        }}
                      />
                   </div>
